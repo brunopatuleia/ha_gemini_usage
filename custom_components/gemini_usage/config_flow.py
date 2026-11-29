@@ -53,6 +53,7 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
+    ANTIGRAVITY_BRAIN_PATH_TEMPLATES,
     CONF_API_KEY,
     CONF_DISPLAY_MODE,
     CONF_GCP_INTERVAL,
@@ -83,22 +84,19 @@ _LOGGER = logging.getLogger(__name__)
 def _default_local_paths() -> list[str]:
     """Return a list of Antigravity brain directories that exist on this machine.
 
-    Expands the standard Windows environment-variable templates defined in
-    ``const.ANTIGRAVITY_BRAIN_PATH_TEMPLATES`` and filters to those that are
-    present on disk.  The result is ordered (``%USERPROFILE%`` checked first)
-    so the first element is always the most-likely correct path.
+    Expands the POSIX and Windows templates defined in
+    ``const.ANTIGRAVITY_BRAIN_PATH_TEMPLATES`` and filters to existing
+    directories while deduplicating and preserving priority order.
 
     Returns:
         A (possibly empty) list of absolute directory paths.
     """
-    templates = [
-        r"%USERPROFILE%\.gemini\antigravity\brain",
-        r"%APPDATA%\.gemini\antigravity\brain",
-    ]
-    found = []
-    for tmpl in templates:
-        expanded = os.path.expandvars(tmpl)
-        if os.path.isdir(expanded):
+    found: list[str] = []
+    seen: set[str] = set()
+    for tmpl in ANTIGRAVITY_BRAIN_PATH_TEMPLATES:
+        expanded = os.path.normpath(os.path.expanduser(os.path.expandvars(tmpl)))
+        if expanded not in seen and os.path.isdir(expanded):
+            seen.add(expanded)
             found.append(expanded)
     return found
 

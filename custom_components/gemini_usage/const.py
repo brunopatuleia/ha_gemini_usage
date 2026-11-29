@@ -30,7 +30,7 @@ from typing import Any
 DOMAIN = "gemini_usage"
 """Unique domain identifier for this integration (must match custom_components directory name)."""
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 """Current integration and daemon release version."""
 
 PLATFORMS = ["sensor", "binary_sensor"]
@@ -131,10 +131,14 @@ METRIC_QUOTA_EXCEEDED = "serviceruntime.googleapis.com/quota/exceeded"
 # ---------------------------------------------------------------------------
 
 ANTIGRAVITY_BRAIN_PATH_TEMPLATES = [
+    "~/.gemini/antigravity-cli/brain",
+    "~/.gemini/antigravity/brain",
+    r"%USERPROFILE%\.gemini\antigravity-cli\brain",
     r"%USERPROFILE%\.gemini\antigravity\brain",
+    r"%APPDATA%\.gemini\antigravity-cli\brain",
     r"%APPDATA%\.gemini\antigravity\brain",
 ]
-"""Windows environment templates for auto-detecting local Antigravity brain logs."""
+"""POSIX and Windows templates for auto-detecting local Antigravity brain logs."""
 
 # ---------------------------------------------------------------------------
 # Model slug helpers
@@ -579,6 +583,13 @@ ANTIGRAVITY_SENSOR_DEFS: dict[str, dict] = {
         "unit": None,
         "icon": "mdi:tag-outline",
         "type": "version",
+    },
+    "antigravity_ai_credits": {
+        "name": "Antigravity AI Credits Remaining",
+        "unit": "credits",
+        "state_class": "measurement",
+        "icon": "mdi:wallet-outline",
+        "type": "credits",
     },
 }
 

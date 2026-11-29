@@ -485,6 +485,12 @@ class AntigravityQuotaSensor(CoordinatorEntity, SensorEntity):
         if sensor_type == "version":
             return VERSION
 
+        if sensor_type == "credits":
+            credits_data = ag_data.get("credits")
+            if isinstance(credits_data, dict):
+                return credits_data.get("remaining_credits")
+            return None
+
         bucket_id = self._sensor_def.get("bucket_id")
         bucket = ag_data.get("buckets", {}).get(bucket_id)
         if not bucket:
@@ -533,6 +539,11 @@ class AntigravityQuotaSensor(CoordinatorEntity, SensorEntity):
             "last_synced": ag_data.get("last_updated"),
         }
 
+
+        if self._sensor_def.get("type") == "credits":
+            credits_data = ag_data.get("credits")
+            if isinstance(credits_data, dict):
+                attrs["upgrade_uri"] = credits_data.get("upgrade_uri", "")
 
         if bucket:
             attrs.update({

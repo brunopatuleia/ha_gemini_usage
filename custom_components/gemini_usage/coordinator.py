@@ -60,7 +60,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Regular expressions for local transcript parsing
 _TOKEN_RE = re.compile(r"(\d[\d,]*)\s+tokens?", re.IGNORECASE)
-_MODEL_RE = re.compile(r"gemini[-/][\w.\-]+", re.IGNORECASE)
+_MODEL_RE = re.compile(r"(?:gemini|claude|gpt)[-/][\w.\-]+", re.IGNORECASE)
 
 
 def _model_slug(name: str) -> str:
@@ -272,6 +272,18 @@ def parse_antigravity_data(data: dict[str, Any]) -> dict[str, Any]:
                 "safe_pace_pct_per_h": safe_pace_pct_per_h,
             }
 
+    credits = data.get("credits")
+    if isinstance(credits, dict) and "remaining_credits" in credits:
+        rem_raw = credits.get("remaining_credits")
+        if rem_raw is not None and not isinstance(rem_raw, bool):
+            try:
+                result["credits"] = {
+                    "remaining_credits": int(rem_raw),
+                    "upgrade_uri": str(credits.get("upgrade_uri", "")),
+                }
+            except (ValueError, TypeError):
+                pass
+
     return result
 
 
@@ -404,13 +416,30 @@ class GeminiUsageCoordinator(DataUpdateCoordinator):
         """Run local agy CLI to fetch live quota JSON."""
         try:
             res = subprocess.run(
-                ["agy", "--print", "/quota", "--output-format", "json"],
+                ["agy", "--log-file", os.devnull, "--print", "/quota", "--output-format", "json"],
                 capture_output=True,
                 text=True,
-                timeout=12,
+                timeout=25,
                 check=True,
             )
-            return json.loads(res.stdout)
+            raw_output = res.stdout.strip()
+            start_idx = raw_output.find("{")
+            end_idx = raw_output.rfind("}")
+            if start_idx != -1 and end_idx != -1:
+                raw_output = raw_output[start_idx : end_idx + 1]
+            data = json.loads(raw_output)
+            if data.get("status") not in (None, "SUCCESS"):
+                _LOGGER.debug("Local agy /quota returned non-success status '%s'", data.get("status"))
+                return None
+            return data
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 2:
+                _LOGGER.warning(
+                    "Local agy /quota exited with code 2 (account quota unavailable — e.g. GEMINI_API_KEY active without Antigravity OAuth)"
+                )
+            else:
+                _LOGGER.debug("Local agy CLI exited with error %d: %s", exc.returncode, exc)
+            return None
         except Exception as exc:
             _LOGGER.debug("Local agy CLI execution failed or timed out: %s", exc)
             return None
@@ -623,6 +652,30 @@ class GeminiUsageCoordinator(DataUpdateCoordinator):
                 if not isinstance(content, str):
                     content = json.dumps(content)
 
+                # Modern Antigravity CLI transcripts record structured token counters
+                # directly on PLANNER_RESPONSE JSONL objects.
+                structured_tokens = 0
+                for tok_key in ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens"):
+                    tok_val = obj.get(tok_key)
+                    if isinstance(tok_val, (int, float)) and not isinstance(tok_val, bool) and tok_val > 0:
+                        structured_tokens += int(tok_val)
+
+                if structured_tokens > 0:
+                    raw_model = obj.get("model")
+                    if isinstance(raw_model, str) and raw_model.strip():
+                        target_models = [raw_model.strip().lower()]
+                    else:
+                        target_models = list({m.lower() for m in _MODEL_RE.findall(content)}) or ["unknown"]
+                    for model_raw in target_models:
+                        slug = _model_slug(model_raw)
+                        entry = totals.setdefault(slug, {"today": 0, "this_month": 0})
+                        if is_today:
+                            entry["today"] += structured_tokens
+                        if is_this_month:
+                            entry["this_month"] += structured_tokens
+                    continue
+
+                # Legacy regex fallback for older transcript formats
                 models_in_line = _MODEL_RE.findall(content)
                 token_matches = _TOKEN_RE.findall(content)
                 token_count = sum(int(t.replace(",", "")) for t in token_matches)

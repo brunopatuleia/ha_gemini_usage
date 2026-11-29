@@ -83,13 +83,23 @@ class AntigravityQuotaJsonView(HomeAssistantView):
         status_val = status_state.state if status_state else "Unknown"
         last_synced = status_state.attributes.get("last_synced") if status_state else None
 
-        bucket_keys = (
+        bucket_keys = [
             "gemini_5h",
             "gemini_weekly",
-            "gemini_argon_weekly",
             "claude_gpt_5h",
             "claude_gpt_weekly",
-        )
+        ]
+        for st in hass.states.async_all("sensor"):
+            eid = st.entity_id
+            if (
+                eid.startswith("sensor.antigravity_")
+                and eid.endswith("_used")
+                and st.state not in ("unknown", "unavailable", "")
+            ):
+                key = eid[len("sensor.antigravity_") : -len("_used")]
+                if key and key not in bucket_keys:
+                    bucket_keys.append(key)
+
         buckets: dict[str, dict] = {}
         for key in bucket_keys:
             used_exact = round(_num_val(f"sensor.antigravity_{key}_used"), 1)
@@ -107,12 +117,20 @@ class AntigravityQuotaJsonView(HomeAssistantView):
                 "risk": _state_val(f"binary_sensor.antigravity_{key}_over_quota_risk") == "on",
             }
 
+        payload: dict = {
+            "status": status_val,
+            "last_synced": last_synced,
+            "buckets": buckets,
+        }
+        credits_state = hass.states.get("sensor.antigravity_ai_credits")
+        if credits_state is not None and credits_state.state not in ("unknown", "unavailable", ""):
+            try:
+                payload["ai_credits"] = int(round(float(credits_state.state)))
+            except (ValueError, TypeError):
+                pass
+
         return self.json(
-            {
-                "status": status_val,
-                "last_synced": last_synced,
-                "buckets": buckets,
-            },
+            payload,
             headers={"Cache-Control": "no-store"},
         )
 

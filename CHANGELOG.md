@@ -5,6 +5,27 @@ All notable changes to the **Gemini Usage Monitor for Home Assistant** (`ha_gemi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.4] - 2026-11-29
+
+### 🛡️ Fixed & Hardened
+* **Suppressed 60-Second CLI Log Bloat (`--log-file /dev/null`)**:
+  * Both `sync_antigravity_quota.py` and `custom_components/gemini_usage/coordinator.py` now pass `--log-file <os.devnull>` when invoking `agy --print /quota`, eliminating the ~1,440 `cli-*.log` files per day accumulating in `~/.gemini/antigravity-cli/log/`.
+* **Timeout & Offline Flap Resilience**:
+  * Increased `agy` CLI subprocess timeout from `15s` (daemon) / `12s` (integration) to `25s` (`AGY_CLI_TIMEOUT`) to tolerate occasional language-server shutdown stalls.
+  * Added 2-poll offline hysteresis (`OFFLINE_CONFIRM_POLLS = 2`) in `sync_antigravity_quota.py`: a single transient CLI timeout/failure holds `Online` status instead of flapping `sensor.antigravity_quota_status` and `/quota.json` to `Offline`.
+  * Added clear diagnostics when `agy` exits with code `2` (introduced in `agy 1.5.11+` when `GEMINI_API_KEY` is active without an Antigravity OAuth account).
+* **Dynamic `/api/gemini_usage/quota.json` Cleanup**:
+  * Removed the stale hardcoded `gemini_argon_weekly` key from `AntigravityQuotaJsonView` in `__init__.py` and replaced the static bucket list with live discovery of active `sensor.antigravity_*_used` entities.
+* **Updated Local Brain Log Discovery & Transcript Parser**:
+  * Expanded `ANTIGRAVITY_BRAIN_PATH_TEMPLATES` and `_default_local_paths()` to auto-detect both `~/.gemini/antigravity-cli/brain` and `~/.gemini/antigravity/brain` across POSIX and Windows.
+  * Updated `_parse_transcript()` in `coordinator.py` to parse modern `PLANNER_RESPONSE` structured token counters (`input_tokens`, `output_tokens`, `cache_read_tokens`, `thinking_tokens`) and top-level `model` fields while retaining legacy regex fallback (broadened for `gemini`, `claude`, and `gpt` models).
+
+### 🚀 Added
+* **Early Quota Reset Tracking & Discord Alerts**:
+  * Confirmed premature resets (>5 minutes before `reset_time`) are logged to `early_resets.jsonl` (git-ignored) and optionally posted to `DISCORD_WEBHOOK_URL` with time-early and inter-reset gap calculations.
+* **Optional Google One AI Credits Sensor (`sensor.antigravity_ai_credits`)**:
+  * Queries `agy --print /credits --output-format json` on a 15-minute cadence (`CREDITS_POLL_INTERVAL = 900`) and publishes `sensor.antigravity_ai_credits` plus `ai_credits` in `/quota.json` and `/api/gemini_usage/quota.json`.
+
 ## [1.2.3] - 2026-11-25
 
 ### 🚀 Added & Fixed

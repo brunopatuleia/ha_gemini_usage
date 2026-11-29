@@ -48,12 +48,20 @@ _LOGGER = logging.getLogger("antigravity_ha_sync")
 
 DEFAULT_INTERVAL = 60  # seconds
 DEFAULT_JSON_PORT = 8787
-VERSION = "1.2.3"
+VERSION = "1.2.4"
+AGY_CLI_TIMEOUT = 25  # seconds
+OFFLINE_CONFIRM_POLLS = 2
+CREDITS_POLL_INTERVAL = 900  # seconds (15 minutes)
 SHUTDOWN_EVENT = threading.Event()
 _DISCOVERED_DYNAMIC_BUCKETS: set[str] = set()
 _LAST_GOOD_BUCKETS: dict[str, dict[str, Any]] = {}
 _PENDING_ZERO_COUNTS: dict[str, int] = {}
 TRANSIENT_ZERO_CONFIRM_POLLS = 2
+_CONSECUTIVE_FETCH_FAILURES = 0
+_LAST_CREDITS_FETCH_MONO = 0.0
+_LAST_CREDITS_DATA: dict[str, Any] | None = None
+EARLY_RESET_LOG_PATH = Path(__file__).parent / "early_resets.jsonl"
+_LAST_EARLY_RESET: dict[str, Any] | None = None
 _QUOTA_SNAPSHOT_LOCK = threading.Lock()
 _QUOTA_SNAPSHOT: dict[str, Any] = {
     "status": "Starting",
@@ -279,13 +287,20 @@ def get_json_server_config() -> tuple[int, str]:
     return port, token
 
 
-def _update_quota_snapshot(status: str, last_synced: str, buckets: dict[str, Any] | None = None) -> None:
+def _update_quota_snapshot(
+    status: str,
+    last_synced: str,
+    buckets: dict[str, Any] | None = None,
+    ai_credits: int | None = None,
+) -> None:
     """Update thread-safe in-memory quota snapshot for the JSON widget endpoint."""
     with _QUOTA_SNAPSHOT_LOCK:
         _QUOTA_SNAPSHOT["status"] = status
         _QUOTA_SNAPSHOT["last_synced"] = last_synced
         if buckets is not None:
             _QUOTA_SNAPSHOT["buckets"] = buckets
+        if ai_credits is not None:
+            _QUOTA_SNAPSHOT["ai_credits"] = ai_credits
 
 
 def start_quota_http_server(port: int, token: str = "") -> ThreadingHTTPServer:
@@ -382,13 +397,13 @@ def format_resets_in(reset_time_iso: str) -> str:
 def fetch_quota_from_agy() -> dict[str, Any] | None:
     """Execute agy CLI and parse quota JSON safely."""
     agy_bin = find_agy_binary()
-    cmd = [agy_bin, "--print", "/quota", "--output-format", "json"]
+    cmd = [agy_bin, "--log-file", os.devnull, "--print", "/quota", "--output-format", "json"]
     try:
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=AGY_CLI_TIMEOUT,
             check=True,
         )
         raw_output = result.stdout.strip()
@@ -407,14 +422,71 @@ def fetch_quota_from_agy() -> dict[str, Any] | None:
         _LOGGER.error("Executable '%s' not found. Set AGY_PATH or ensure agy is in PATH.", agy_bin)
     except subprocess.CalledProcessError as err:
         err_msg = (err.stderr or err.stdout or "No error output").strip()
-        _LOGGER.error("agy exited with error (code %d): %s", err.returncode, err_msg)
+        if err.returncode == 2:
+            _LOGGER.error(
+                "agy exited with code 2 (account quota unavailable — e.g. GEMINI_API_KEY active without Antigravity OAuth): %s",
+                err_msg,
+            )
+        else:
+            _LOGGER.error("agy exited with error (code %d): %s", err.returncode, err_msg)
     except subprocess.TimeoutExpired:
-        _LOGGER.error("Timeout fetching quota from agy CLI (>15s)")
+        _LOGGER.error("Timeout fetching quota from agy CLI (>%ds)", AGY_CLI_TIMEOUT)
     except json.JSONDecodeError as err:
         _LOGGER.error("Failed to decode JSON from agy output: %s", err)
     except Exception as exc:
         _LOGGER.error("Unexpected error querying agy: %s", exc)
     return None
+
+
+def fetch_credits_from_agy(force: bool = False) -> dict[str, Any] | None:
+    """Execute agy CLI /credits on a slower cadence and cache remaining G1 AI credits."""
+    global _LAST_CREDITS_FETCH_MONO, _LAST_CREDITS_DATA
+    now_mono = time.monotonic()
+    if (
+        not force
+        and _LAST_CREDITS_FETCH_MONO > 0
+        and (now_mono - _LAST_CREDITS_FETCH_MONO) < CREDITS_POLL_INTERVAL
+    ):
+        return _LAST_CREDITS_DATA
+
+    _LAST_CREDITS_FETCH_MONO = now_mono
+    agy_bin = find_agy_binary()
+    cmd = [agy_bin, "--log-file", os.devnull, "--print", "/credits", "--output-format", "json"]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=AGY_CLI_TIMEOUT,
+            check=True,
+        )
+        raw_output = result.stdout.strip()
+        start_idx = raw_output.find("{")
+        end_idx = raw_output.rfind("}")
+        if start_idx != -1 and end_idx != -1:
+            raw_output = raw_output[start_idx : end_idx + 1]
+
+        data = json.loads(raw_output)
+        if data.get("status") not in (None, "SUCCESS"):
+            _LOGGER.debug("agy /credits returned non-success status '%s'", data.get("status"))
+            return _LAST_CREDITS_DATA
+
+        cmd_data = data.get("command", {}).get("data", {})
+        if not isinstance(cmd_data, dict):
+            return _LAST_CREDITS_DATA
+
+        rem_raw = cmd_data.get("remaining_credits")
+        if rem_raw is None or isinstance(rem_raw, bool):
+            return _LAST_CREDITS_DATA
+        rem_int = int(rem_raw)
+        _LAST_CREDITS_DATA = {
+            "remaining_credits": rem_int,
+            "upgrade_uri": str(cmd_data.get("upgrade_uri", "")),
+        }
+    except Exception as exc:
+        _LOGGER.debug("Optional agy /credits query skipped/failed: %s", exc)
+
+    return _LAST_CREDITS_DATA
 
 
 # ---------------------------------------------------------------------------
@@ -585,6 +657,107 @@ def _parse_iso_utc(ts: str) -> datetime | None:
         return None
 
 
+def _format_duration_short(total_seconds: int) -> str:
+    """Format a duration in seconds as '2d 11h', '4h 12m', or '15m'."""
+    total_seconds = max(0, int(total_seconds))
+    days = total_seconds // 86400
+    hours = (total_seconds % 86400) // 3600
+    minutes = (total_seconds % 3600) // 60
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def _get_discord_webhook_url() -> str:
+    """Resolve optional Discord webhook URL from environment or .env."""
+    env_vars = load_env_file()
+    return (
+        os.environ.get("DISCORD_WEBHOOK_URL")
+        or env_vars.get("DISCORD_WEBHOOK_URL")
+        or ""
+    ).strip()
+
+
+def record_early_reset(
+    bucket_id: str,
+    previous_used_pct: float,
+    scheduled_reset_time: str,
+    new_reset_time: str,
+    now_dt: datetime,
+) -> dict[str, Any]:
+    """Log a confirmed early quota reset to early_resets.jsonl and notify Discord if configured."""
+    global _LAST_EARLY_RESET
+    sched_dt = _parse_iso_utc(scheduled_reset_time)
+    early_sec = max(0, int((sched_dt - now_dt).total_seconds())) if sched_dt else 0
+    early_str = _format_duration_short(early_sec)
+
+    # Compute gap since previous early reset for this bucket
+    gap_str: str | None = None
+    if EARLY_RESET_LOG_PATH.is_file():
+        try:
+            with open(EARLY_RESET_LOG_PATH, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                        if entry.get("bucket_id") == bucket_id and entry.get("detected_at"):
+                            prev_dt = _parse_iso_utc(entry["detected_at"])
+                            if prev_dt is not None and now_dt > prev_dt:
+                                gap_str = _format_duration_short(int((now_dt - prev_dt).total_seconds()))
+                    except Exception:
+                        continue
+        except Exception as exc:
+            _LOGGER.debug("Could not read %s: %s", EARLY_RESET_LOG_PATH, exc)
+
+    record: dict[str, Any] = {
+        "detected_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "bucket_id": bucket_id,
+        "previous_used_pct": previous_used_pct,
+        "scheduled_reset_time": scheduled_reset_time,
+        "early_by_seconds": early_sec,
+        "early_by": early_str,
+        "new_reset_time": new_reset_time,
+        "gap_since_previous": gap_str,
+    }
+    _LAST_EARLY_RESET = record
+
+    try:
+        with open(EARLY_RESET_LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        _LOGGER.warning("Failed to append early reset log: %s", exc)
+
+    webhook_url = _get_discord_webhook_url()
+    if webhook_url:
+        gap_line = f"\n• **Gap since last early reset:** `{gap_str}`" if gap_str else ""
+        msg = (
+            f"🔄 **Early Antigravity Quota Reset Detected**\n"
+            f"• **Pool:** `{bucket_id}`\n"
+            f"• **Drop:** `{previous_used_pct}% → 0%`\n"
+            f"• **Was due:** `{scheduled_reset_time}` (**{early_str} early**)"
+            f"{gap_line}\n"
+            f"• **Detected (UTC):** `{record['detected_at']}`"
+        )
+        try:
+            req = urllib.request.Request(
+                webhook_url,
+                data=json.dumps({"content": msg}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": f"AntigravityQuotaTracker/{VERSION}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5):
+                pass
+            _LOGGER.info("Sent early-reset Discord alert for '%s'", bucket_id)
+        except Exception as exc:
+            _LOGGER.warning("Discord early-reset alert failed: %s", exc)
+
+    return record
+
+
 def filter_transient_zero_glitches(payload: dict[str, Any]) -> dict[str, Any]:
     """Suppress single-poll transient 0% readings before a bucket's scheduled reset.
 
@@ -632,11 +805,23 @@ def filter_transient_zero_glitches(payload: dict[str, Any]) -> dict[str, Any]:
                         )
                         buckets[idx] = dict(prev_bucket)
                         continue
+                    prev_used = round((1.0 - float(prev_bucket.get("remaining_fraction", 1.0))) * 100.0, 1)
                     _LOGGER.info(
-                        "Confirmed early reset for '%s' after %d consecutive 0%% polls",
+                        "Confirmed early reset for '%s' after %d consecutive 0%% polls (was %.1f%%, due %s)",
                         bucket_id,
                         count,
+                        prev_used,
+                        prev_bucket.get("reset_time", ""),
                     )
+                    # Log & notify if reset happened >5 minutes before scheduled reset_time
+                    if (prev_reset_dt - now_dt).total_seconds() > 300:
+                        record_early_reset(
+                            bucket_id=bucket_id,
+                            previous_used_pct=prev_used,
+                            scheduled_reset_time=prev_bucket.get("reset_time", ""),
+                            new_reset_time=bucket.get("reset_time", ""),
+                            now_dt=now_dt,
+                        )
                 _LAST_GOOD_BUCKETS.pop(bucket_id, None)
                 _PENDING_ZERO_COUNTS.pop(bucket_id, None)
             else:
@@ -651,10 +836,22 @@ def filter_transient_zero_glitches(payload: dict[str, Any]) -> dict[str, Any]:
 
 def sync_once(client: HomeAssistantClient) -> bool:
     """Fetch current quota and publish all sensors with fail-fast circuit breaker."""
+    global _CONSECUTIVE_FETCH_FAILURES
     payload = fetch_quota_from_agy()
     now_iso = datetime.now(timezone.utc).isoformat()
 
     if not payload:
+        _CONSECUTIVE_FETCH_FAILURES += 1
+        with _QUOTA_SNAPSHOT_LOCK:
+            current_status = _QUOTA_SNAPSHOT.get("status")
+        if current_status == "Online" and _CONSECUTIVE_FETCH_FAILURES < OFFLINE_CONFIRM_POLLS:
+            _LOGGER.warning(
+                "Transient agy CLI failure (%d/%d) — holding Online status pending retry",
+                _CONSECUTIVE_FETCH_FAILURES,
+                OFFLINE_CONFIRM_POLLS,
+            )
+            return False
+
         _update_quota_snapshot("Offline", now_iso)
         try:
             client.post_state(
@@ -671,8 +868,14 @@ def sync_once(client: HomeAssistantClient) -> bool:
             pass
         return False
 
+    _CONSECUTIVE_FETCH_FAILURES = 0
+
     # Filter out single-poll transient 0% backend shard glitches before publishing
     payload = filter_transient_zero_glitches(payload)
+
+    credits_data = fetch_credits_from_agy()
+    if credits_data is not None:
+        payload["credits"] = credits_data
 
     # 1. Push payload to Home Assistant Custom Component webhook
     try:
@@ -986,7 +1189,25 @@ def sync_once(client: HomeAssistantClient) -> bool:
             },
         )
 
-        _update_quota_snapshot("Online", now_iso, json_buckets)
+        # Optional G1 AI Credits sensor
+        ai_credits_val: int | None = None
+        if credits_data is not None:
+            ai_credits_val = credits_data["remaining_credits"]
+            client.post_state(
+                "sensor.antigravity_ai_credits",
+                ai_credits_val,
+                {
+                    "friendly_name": "Antigravity AI Credits Remaining",
+                    "unit_of_measurement": "credits",
+                    "state_class": "measurement",
+                    "icon": "mdi:wallet-outline",
+                    "upgrade_uri": credits_data.get("upgrade_uri", ""),
+                    "last_synced": now_iso,
+                    "version": VERSION,
+                },
+            )
+
+        _update_quota_snapshot("Online", now_iso, json_buckets, ai_credits=ai_credits_val)
 
     except HomeAssistantUnreachableError as exc:
         _LOGGER.warning("Home Assistant became unreachable during sync (%s). Aborting remaining updates.", exc)
