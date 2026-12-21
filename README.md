@@ -34,8 +34,8 @@ A real-time monitor for **Google Antigravity** compute limits and **Google Gemin
 
 ### 1. Antigravity Compute Quotas (No Google API key required!)
 Monitors your active **Google Antigravity** rolling compute capacity:
-* **Gemini Models** (*Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon / Carbon / Argon), Gemini 3.8 Flash*): Weekly Limit & 5-Hour rolling refresh window
-* **Claude & GPT Models** (*Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B*): Weekly Limit & 5-Hour rolling refresh window
+* **Gemini Models** (*Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)*): Weekly Limit & 5-Hour rolling refresh window
+* **Claude & GPT Models** (*Claude Opus 5.5, Claude Sonnet 5.5*): Weekly Limit & 5-Hour rolling refresh window
 * **Automatic Dynamic Bucket Discovery**: Any separate or future quota bucket introduced by Antigravity (e.g., dedicated model pools or new Orchestrator buckets) is automatically discovered and registered with all 9 sensors — no manual code updates required!
 * **Live Reset Timers**: Countdown to reset (e.g., `Resets in 2d 19h` or `3h 16m`)
 * **Two Display Styles**: 
@@ -120,9 +120,9 @@ These entities dynamically adapt their state and label to your display preferenc
 
 | Entity ID | Friendly Name | Default Metric | Description |
 | :--- | :--- | :---: | :--- |
-| `sensor.antigravity_gemini_weekly` | Gemini Models — Weekly Quota Used | **Used %** | Weekly compute used by Gemini 4 Neon, Carbon, Argon, Hydrogen, Orchestrator & Gemini 3.8 Flash |
+| `sensor.antigravity_gemini_weekly` | Gemini Models — Weekly Quota Used | **Used %** | Weekly compute used by Gemini Neon, Carbon, Helium, Hydrogen & Orchestrator (Neon / Carbon) |
 | `sensor.antigravity_gemini_5h` | Gemini Models — Five Hour Quota Used | **Used %** | 5-Hour rolling compute used by Gemini Models |
-| `sensor.antigravity_claude_gpt_weekly` | Claude & GPT — Weekly Quota Used | **Used %** | Weekly compute used by Claude Opus 5.5, Claude Sonnet 5.5 & GPT-OSS 120B |
+| `sensor.antigravity_claude_gpt_weekly` | Claude & GPT — Weekly Quota Used | **Used %** | Weekly compute used by Claude Opus 5.5 & Claude Sonnet 5.5 |
 | `sensor.antigravity_claude_gpt_5h` | Claude & GPT — Five Hour Quota Used | **Used %** | 5-Hour rolling compute used by Claude & GPT Models |
 | `sensor.antigravity_quota_status` | Antigravity Quota Status | `Online` | Connection status and sync heartbeat |
 | `sensor.antigravity_ai_credits` | Antigravity AI Credits Remaining | `0` credits | Optional Google One AI credit balance (polled every 15m via `/credits`) |
