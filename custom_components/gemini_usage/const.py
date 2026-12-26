@@ -30,7 +30,7 @@ from typing import Any
 DOMAIN = "gemini_usage"
 """Unique domain identifier for this integration (must match custom_components directory name)."""
 
-VERSION = "1.2.4"
+VERSION = "1.3.0"
 """Current integration and daemon release version."""
 
 PLATFORMS = ["sensor", "binary_sensor"]
@@ -590,6 +590,81 @@ ANTIGRAVITY_SENSOR_DEFS: dict[str, dict] = {
         "state_class": "measurement",
         "icon": "mdi:wallet-outline",
         "type": "credits",
+    },
+    # 11. Local Transcript Tokens Used, Active Usage Time & Session Time Logs
+    "antigravity_tokens_today": {
+        "name": "Antigravity Tokens Used (Today)",
+        "unit": "tokens",
+        "state_class": "measurement",
+        "icon": "mdi:counter",
+        "type": "usage_tokens",
+        "window": "today",
+    },
+    "antigravity_tokens_7d": {
+        "name": "Antigravity Tokens Used (Last 7 Days)",
+        "unit": "tokens",
+        "state_class": "measurement",
+        "icon": "mdi:counter",
+        "type": "usage_tokens",
+        "window": "7d",
+    },
+    "antigravity_tokens_month": {
+        "name": "Antigravity Tokens Used (This Month)",
+        "unit": "tokens",
+        "state_class": "measurement",
+        "icon": "mdi:counter",
+        "type": "usage_tokens",
+        "window": "month",
+    },
+    "antigravity_tokens_total": {
+        "name": "Antigravity Tokens Used (All-Time)",
+        "unit": "tokens",
+        "state_class": "total_increasing",
+        "icon": "mdi:counter",
+        "type": "usage_tokens",
+        "window": "total",
+    },
+    "antigravity_usage_time_today": {
+        "name": "Antigravity Usage Time (Today)",
+        "unit": "min",
+        "device_class": "duration",
+        "state_class": "measurement",
+        "icon": "mdi:timer-outline",
+        "type": "usage_time",
+        "window": "today",
+    },
+    "antigravity_usage_time_7d": {
+        "name": "Antigravity Usage Time (Last 7 Days)",
+        "unit": "min",
+        "device_class": "duration",
+        "state_class": "measurement",
+        "icon": "mdi:timer-outline",
+        "type": "usage_time",
+        "window": "7d",
+    },
+    "antigravity_usage_time_month": {
+        "name": "Antigravity Usage Time (This Month)",
+        "unit": "min",
+        "device_class": "duration",
+        "state_class": "measurement",
+        "icon": "mdi:timer-outline",
+        "type": "usage_time",
+        "window": "month",
+    },
+    "antigravity_usage_time_total": {
+        "name": "Antigravity Usage Time (All-Time)",
+        "unit": "min",
+        "device_class": "duration",
+        "state_class": "total_increasing",
+        "icon": "mdi:timer-outline",
+        "type": "usage_time",
+        "window": "total",
+    },
+    "antigravity_last_session": {
+        "name": "Antigravity Last Session",
+        "unit": None,
+        "icon": "mdi:history",
+        "type": "last_session",
     },
 }
 

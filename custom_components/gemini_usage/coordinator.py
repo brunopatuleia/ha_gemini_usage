@@ -284,6 +284,10 @@ def parse_antigravity_data(data: dict[str, Any]) -> dict[str, Any]:
             except (ValueError, TypeError):
                 pass
 
+    usage_stats = data.get("usage_stats")
+    if isinstance(usage_stats, dict):
+        result["usage_stats"] = usage_stats
+
     return result
 
 

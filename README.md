@@ -126,7 +126,10 @@ These entities dynamically adapt their state and label to your display preferenc
 | `sensor.antigravity_claude_gpt_5h` | Claude & GPT — Five Hour Quota Used | **Used %** | 5-Hour rolling compute used by Claude & GPT Models |
 | `sensor.antigravity_quota_status` | Antigravity Quota Status | `Online` | Connection status and sync heartbeat |
 | `sensor.antigravity_ai_credits` | Antigravity AI Credits Remaining | `0` credits | Optional Google One AI credit balance (polled every 15m via `/credits`) |
-| `sensor.antigravity_version` | Antigravity Integration Version | `1.2.4` | Installed release version and diagnostics |
+| `sensor.antigravity_tokens_today` / `_7d` / `_month` / `_total` | Antigravity Tokens Used | `tokens` | Exact local transcript token totals with input, output, cache-read & per-model breakdown |
+| `sensor.antigravity_usage_time_today` / `_7d` / `_month` / `_total` | Antigravity Usage Time | `min` | Active work time (idle gaps > 5m split sessions) with formatted `Xh Ym`, session & turn counts |
+| `sensor.antigravity_last_session` | Antigravity Last Session | `14m` | Most recent session duration + `recent_sessions` (last 20) & `daily_logs` (last 14d) time logs |
+| `sensor.antigravity_version` | Antigravity Integration Version | `1.3.0` | Installed release version and diagnostics |
 
 > [!TIP]
 > **Future-Proof Auto-Discovery**: When Antigravity introduces a new quota bucket (e.g. `gemini-carbon-wtu-weekly`), both the sync daemon and the Home Assistant integration automatically generate `sensor.antigravity_<bucket>` along with its `_used`, `_remaining`, `_resets_in`, `_burn_rate`, `_projected`, `_runway`, `_pace`, and `binary_sensor.antigravity_<bucket>_over_quota_risk` entities.
@@ -449,6 +452,43 @@ entities:
     name: Claude Time to Depletion
   - entity: sensor.antigravity_claude_gpt_weekly_pace
     name: Claude Pace Status
+```
+
+---
+
+### 8. Usage Time, Tokens Used & Session Time Logs Card
+Displays active usage time, token consumption, and a live session time-log table powered by your local Antigravity transcripts (also served as JSON at `:8787/usage.json`, `:8787/timelogs.json`, and `/api/gemini_usage/timelogs.json`, plus persisted locally to `time_logs.jsonl`):
+
+```yaml
+type: vertical-stack
+cards:
+  - type: entities
+    title: Antigravity Usage Time & Tokens
+    show_header_toggle: false
+    entities:
+      - entity: sensor.antigravity_usage_time_today
+        name: Active Time (Today)
+      - entity: sensor.antigravity_usage_time_7d
+        name: Active Time (7 Days)
+      - entity: sensor.antigravity_usage_time_month
+        name: Active Time (Month)
+      - entity: sensor.antigravity_tokens_today
+        name: Tokens Used (Today)
+      - entity: sensor.antigravity_tokens_7d
+        name: Tokens Used (7 Days)
+      - entity: sensor.antigravity_tokens_month
+        name: Tokens Used (Month)
+      - entity: sensor.antigravity_last_session
+        name: Last Session
+
+  - type: markdown
+    title: Recent Antigravity Time Logs
+    content: |
+      | Start (UTC) | Duration | Turns | Tokens | Models |
+      | :--- | :---: | :---: | :---: | :--- |
+      {% for s in (state_attr('sensor.antigravity_last_session', 'recent_sessions') or [])[:10] -%}
+      | {{ s.start[5:16] | replace('T', ' ') }} | {{ s.duration }} | {{ s.turns }} | {{ '{:,}'.format(s.tokens_total) }} | {{ s.models | join(', ') }} |
+      {% endfor %}
 ```
 
 ---

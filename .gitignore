@@ -32,6 +32,7 @@ ENV/
 .homeassistant/
 *.log
 early_resets.jsonl
+time_logs.jsonl
 
 # IDE & OS
 .vscode/

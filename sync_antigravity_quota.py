@@ -26,7 +26,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -48,7 +48,8 @@ _LOGGER = logging.getLogger("antigravity_ha_sync")
 
 DEFAULT_INTERVAL = 60  # seconds
 DEFAULT_JSON_PORT = 8787
-VERSION = "1.2.4"
+DEFAULT_SESSION_IDLE_TIMEOUT = 300  # seconds (5 min gap splits work sessions)
+VERSION = "1.3.0"
 AGY_CLI_TIMEOUT = 25  # seconds
 OFFLINE_CONFIRM_POLLS = 2
 CREDITS_POLL_INTERVAL = 900  # seconds (15 minutes)
@@ -61,13 +62,18 @@ _CONSECUTIVE_FETCH_FAILURES = 0
 _LAST_CREDITS_FETCH_MONO = 0.0
 _LAST_CREDITS_DATA: dict[str, Any] | None = None
 EARLY_RESET_LOG_PATH = Path(__file__).parent / "early_resets.jsonl"
+TIME_LOGS_PATH = Path(__file__).parent / "time_logs.jsonl"
 _LAST_EARLY_RESET: dict[str, Any] | None = None
+_TRANSCRIPT_CACHE: dict[str, dict[str, Any]] = {}
+_LAST_TIMELOG_SIGNATURE: tuple[int, str] | None = None
 _QUOTA_SNAPSHOT_LOCK = threading.Lock()
 _QUOTA_SNAPSHOT: dict[str, Any] = {
     "status": "Starting",
     "last_synced": None,
     "buckets": {},
 }
+_USAGE_SNAPSHOT: dict[str, Any] = {}
+_TIMELOGS_SNAPSHOT: list[dict[str, Any]] = []
 
 ENV_PATHS = [
     Path(__file__).parent / ".env",
@@ -292,8 +298,11 @@ def _update_quota_snapshot(
     last_synced: str,
     buckets: dict[str, Any] | None = None,
     ai_credits: int | None = None,
+    usage_stats: dict[str, Any] | None = None,
+    all_sessions: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Update thread-safe in-memory quota snapshot for the JSON widget endpoint."""
+    """Update thread-safe in-memory quota, usage, and time-log snapshots."""
+    global _USAGE_SNAPSHOT, _TIMELOGS_SNAPSHOT
     with _QUOTA_SNAPSHOT_LOCK:
         _QUOTA_SNAPSHOT["status"] = status
         _QUOTA_SNAPSHOT["last_synced"] = last_synced
@@ -301,20 +310,36 @@ def _update_quota_snapshot(
             _QUOTA_SNAPSHOT["buckets"] = buckets
         if ai_credits is not None:
             _QUOTA_SNAPSHOT["ai_credits"] = ai_credits
+        if usage_stats is not None:
+            _USAGE_SNAPSHOT = usage_stats
+            _QUOTA_SNAPSHOT["usage"] = {
+                "tokens_today": usage_stats.get("today", {}).get("tokens_total", 0),
+                "tokens_7d": usage_stats.get("7d", {}).get("tokens_total", 0),
+                "tokens_month": usage_stats.get("month", {}).get("tokens_total", 0),
+                "tokens_total": usage_stats.get("total", {}).get("tokens_total", 0),
+                "usage_minutes_today": usage_stats.get("today", {}).get("usage_minutes", 0.0),
+                "usage_formatted_today": usage_stats.get("today", {}).get("usage_formatted", "0m"),
+                "usage_minutes_7d": usage_stats.get("7d", {}).get("usage_minutes", 0.0),
+                "usage_formatted_7d": usage_stats.get("7d", {}).get("usage_formatted", "0m"),
+                "sessions_today": usage_stats.get("today", {}).get("sessions", 0),
+            }
+        if all_sessions is not None:
+            _TIMELOGS_SNAPSHOT = all_sessions
 
 
 def start_quota_http_server(port: int, token: str = "") -> ThreadingHTTPServer:
-    """Start a lightweight read-only HTTP server exposing /quota.json for KWGT."""
+    """Start a lightweight read-only HTTP server exposing /quota.json, /usage.json, and /timelogs.json."""
 
     class _QuotaHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
-            if parsed.path not in ("/", "/quota.json"):
+            if parsed.path not in ("/", "/quota.json", "/usage.json", "/timelogs.json"):
                 self.send_error(404, "Not Found")
                 return
 
+            qs = parse_qs(parsed.query)
             if token:
-                qs_token = (parse_qs(parsed.query).get("token") or [""])[0]
+                qs_token = (qs.get("token") or [""])[0]
                 hdr_token = self.headers.get("X-Quota-Token", "")
                 provided = qs_token or hdr_token
                 if not hmac.compare_digest(provided, token):
@@ -322,7 +347,22 @@ def start_quota_http_server(port: int, token: str = "") -> ThreadingHTTPServer:
                     return
 
             with _QUOTA_SNAPSHOT_LOCK:
-                body = json.dumps(_QUOTA_SNAPSHOT, ensure_ascii=False).encode("utf-8")
+                if parsed.path == "/usage.json":
+                    data_obj: Any = dict(_USAGE_SNAPSHOT)
+                elif parsed.path == "/timelogs.json":
+                    raw_limit = (qs.get("limit") or ["100"])[0]
+                    try:
+                        limit = max(1, min(2000, int(raw_limit)))
+                    except ValueError:
+                        limit = 100
+                    data_obj = {
+                        "count": len(_TIMELOGS_SNAPSHOT),
+                        "returned": min(limit, len(_TIMELOGS_SNAPSHOT)),
+                        "sessions": _TIMELOGS_SNAPSHOT[:limit],
+                    }
+                else:
+                    data_obj = dict(_QUOTA_SNAPSHOT)
+                body = json.dumps(data_obj, ensure_ascii=False).encode("utf-8")
 
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -337,7 +377,10 @@ def start_quota_http_server(port: int, token: str = "") -> ThreadingHTTPServer:
     server = ThreadingHTTPServer(("0.0.0.0", port), _QuotaHandler)
     thread = threading.Thread(target=server.serve_forever, name="quota-json-http", daemon=True)
     thread.start()
-    _LOGGER.info("Serving read-only KWGT JSON feed at http://0.0.0.0:%d/quota.json", port)
+    _LOGGER.info(
+        "Serving read-only JSON feeds at http://0.0.0.0:%d/quota.json (/usage.json, /timelogs.json)",
+        port,
+    )
     return server
 
 
@@ -834,6 +877,364 @@ def filter_transient_zero_glitches(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+# ---------------------------------------------------------------------------
+# Local Transcript Usage, Active Time & Session Time-Log Scanner
+# ---------------------------------------------------------------------------
+
+def find_brain_dir() -> Path | None:
+    """Locate the Antigravity local brain directory containing conversation transcripts."""
+    env_vars = load_env_file()
+    configured = (
+        os.environ.get("ANTIGRAVITY_BRAIN_DIR")
+        or env_vars.get("ANTIGRAVITY_BRAIN_DIR")
+        or ""
+    ).strip()
+    candidates: list[Path] = []
+    if configured:
+        candidates.append(Path(os.path.expanduser(configured)))
+    candidates.extend([
+        Path.home() / ".gemini" / "antigravity-cli" / "brain",
+        Path.home() / ".gemini" / "antigravity" / "brain",
+    ])
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def get_session_idle_timeout() -> int:
+    """Return idle gap threshold (seconds) used to split work sessions."""
+    env_vars = load_env_file()
+    raw = (
+        os.environ.get("SESSION_IDLE_TIMEOUT")
+        or env_vars.get("SESSION_IDLE_TIMEOUT")
+        or str(DEFAULT_SESSION_IDLE_TIMEOUT)
+    ).strip()
+    try:
+        return max(30, int(raw))
+    except ValueError:
+        return DEFAULT_SESSION_IDLE_TIMEOUT
+
+
+def _parse_transcript_sessions(
+    transcript_path: Path,
+    conversation_id: str,
+    idle_timeout: int,
+) -> list[dict[str, Any]]:
+    """Parse a single transcript.jsonl into discrete active work sessions."""
+    sessions: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+
+    def _finalize(sess: dict[str, Any]) -> None:
+        if sess["turns"] == 0 and sess["prompts"] == 0 and sess["tokens_total"] == 0:
+            return
+        start_dt: datetime = sess["start_dt"]
+        end_dt: datetime = sess["end_dt"]
+        dur_sec = max(0, int((end_dt - start_dt).total_seconds()))
+        sessions.append({
+            "conversation_id": conversation_id,
+            "start": start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end": end_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "start_ts": start_dt.timestamp(),
+            "end_ts": end_dt.timestamp(),
+            "duration_seconds": dur_sec,
+            "duration": _format_duration_short(dur_sec) if dur_sec >= 60 else f"{dur_sec}s",
+            "turns": sess["turns"],
+            "prompts": sess["prompts"],
+            "tokens_input": sess["tokens_input"],
+            "tokens_output": sess["tokens_output"],
+            "tokens_cache_read": sess["tokens_cache_read"],
+            "tokens_thinking": sess["tokens_thinking"],
+            "tokens_total": sess["tokens_total"],
+            "models": sorted(sess["model_tokens"].keys()),
+            "model_tokens": dict(sess["model_tokens"]),
+        })
+
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for raw_line in fh:
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+
+                dt = _parse_iso_utc(str(obj.get("created_at", "")))
+                if dt is None:
+                    continue
+
+                if cur is None:
+                    cur = {
+                        "start_dt": dt,
+                        "end_dt": dt,
+                        "turns": 0,
+                        "prompts": 0,
+                        "tokens_input": 0,
+                        "tokens_output": 0,
+                        "tokens_cache_read": 0,
+                        "tokens_thinking": 0,
+                        "tokens_total": 0,
+                        "model_tokens": {},
+                    }
+                else:
+                    gap = (dt - cur["end_dt"]).total_seconds()
+                    if gap > idle_timeout:
+                        _finalize(cur)
+                        cur = {
+                            "start_dt": dt,
+                            "end_dt": dt,
+                            "turns": 0,
+                            "prompts": 0,
+                            "tokens_input": 0,
+                            "tokens_output": 0,
+                            "tokens_cache_read": 0,
+                            "tokens_thinking": 0,
+                            "tokens_total": 0,
+                            "model_tokens": {},
+                        }
+                    elif dt > cur["end_dt"]:
+                        cur["end_dt"] = dt
+
+                step_type = str(obj.get("type", ""))
+                if step_type == "USER_INPUT":
+                    cur["prompts"] += 1
+                elif step_type == "PLANNER_RESPONSE":
+                    cur["turns"] += 1
+
+                def _tok(key: str) -> int:
+                    v = obj.get(key)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                        return int(v)
+                    return 0
+
+                t_in = _tok("input_tokens")
+                t_out = _tok("output_tokens")
+                t_cache = _tok("cache_read_tokens")
+                t_think = _tok("thinking_tokens")
+                t_sum = t_in + t_out + t_cache + t_think
+
+                if t_sum > 0:
+                    cur["tokens_input"] += t_in
+                    cur["tokens_output"] += t_out
+                    cur["tokens_cache_read"] += t_cache
+                    cur["tokens_thinking"] += t_think
+                    cur["tokens_total"] += t_sum
+                    model_name = str(obj.get("model") or "unknown").strip().lower()
+                    cur["model_tokens"][model_name] = cur["model_tokens"].get(model_name, 0) + t_sum
+    except Exception as exc:
+        _LOGGER.debug("Failed to parse transcript %s: %s", transcript_path, exc)
+
+    if cur is not None:
+        _finalize(cur)
+    return sessions
+
+
+def _empty_window_agg() -> dict[str, Any]:
+    return {
+        "usage_seconds": 0,
+        "tokens_input": 0,
+        "tokens_output": 0,
+        "tokens_cache_read": 0,
+        "tokens_thinking": 0,
+        "tokens_total": 0,
+        "sessions": 0,
+        "turns": 0,
+        "prompts": 0,
+        "by_model": {},
+    }
+
+
+def _add_session_to_agg(agg: dict[str, Any], sess: dict[str, Any]) -> None:
+    agg["usage_seconds"] += sess["duration_seconds"]
+    agg["tokens_input"] += sess["tokens_input"]
+    agg["tokens_output"] += sess["tokens_output"]
+    agg["tokens_cache_read"] += sess["tokens_cache_read"]
+    agg["tokens_thinking"] += sess["tokens_thinking"]
+    agg["tokens_total"] += sess["tokens_total"]
+    agg["sessions"] += 1
+    agg["turns"] += sess["turns"]
+    agg["prompts"] += sess["prompts"]
+    for m_name, m_tok in sess.get("model_tokens", {}).items():
+        agg["by_model"][m_name] = agg["by_model"].get(m_name, 0) + m_tok
+
+
+def _finalize_window_agg(agg: dict[str, Any]) -> dict[str, Any]:
+    sec = agg["usage_seconds"]
+    top_models = dict(
+        sorted(agg["by_model"].items(), key=lambda kv: kv[1], reverse=True)[:15]
+    )
+    return {
+        "usage_seconds": sec,
+        "usage_minutes": round(sec / 60.0, 1),
+        "usage_hours": round(sec / 3600.0, 2),
+        "usage_formatted": _format_duration_short(sec),
+        "tokens_input": agg["tokens_input"],
+        "tokens_output": agg["tokens_output"],
+        "tokens_cache_read": agg["tokens_cache_read"],
+        "tokens_thinking": agg["tokens_thinking"],
+        "tokens_total": agg["tokens_total"],
+        "sessions": agg["sessions"],
+        "turns": agg["turns"],
+        "prompts": agg["prompts"],
+        "by_model": top_models,
+    }
+
+
+def collect_local_usage_and_timelogs() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Scan local Antigravity transcripts (mtime-cached) for tokens, usage time, and time logs."""
+    global _LAST_TIMELOG_SIGNATURE
+    brain_dir = find_brain_dir()
+    if brain_dir is None:
+        return None, []
+
+    idle_timeout = get_session_idle_timeout()
+    seen_paths: set[str] = set()
+    all_sessions_raw: list[dict[str, Any]] = []
+
+    try:
+        entries = list(os.scandir(brain_dir))
+    except OSError as exc:
+        _LOGGER.debug("Could not scan brain dir %s: %s", brain_dir, exc)
+        return None, []
+
+    for conv_entry in entries:
+        if not conv_entry.is_dir():
+            continue
+        transcript_path = Path(conv_entry.path) / ".system_generated" / "logs" / "transcript.jsonl"
+        if not transcript_path.is_file():
+            continue
+        key = str(transcript_path)
+        seen_paths.add(key)
+        try:
+            st = transcript_path.stat()
+        except OSError:
+            continue
+
+        cached = _TRANSCRIPT_CACHE.get(key)
+        if (
+            cached is not None
+            and cached.get("mtime_ns") == st.st_mtime_ns
+            and cached.get("size") == st.st_size
+            and cached.get("idle_timeout") == idle_timeout
+        ):
+            all_sessions_raw.extend(cached["sessions"])
+        else:
+            parsed = _parse_transcript_sessions(transcript_path, conv_entry.name, idle_timeout)
+            _TRANSCRIPT_CACHE[key] = {
+                "mtime_ns": st.st_mtime_ns,
+                "size": st.st_size,
+                "idle_timeout": idle_timeout,
+                "sessions": parsed,
+            }
+            all_sessions_raw.extend(parsed)
+
+    # Prune deleted transcript files from cache
+    for stale_key in list(_TRANSCRIPT_CACHE.keys()):
+        if stale_key not in seen_paths:
+            _TRANSCRIPT_CACHE.pop(stale_key, None)
+
+    # Sort newest first
+    all_sessions_raw.sort(key=lambda s: s["end_ts"], reverse=True)
+
+    now_local = datetime.now().astimezone()
+    today_str = now_local.strftime("%Y-%m-%d")
+    month_str = now_local.strftime("%Y-%m")
+    cutoff_7d_ts = (now_local - timedelta(days=7)).timestamp()
+
+    agg_today = _empty_window_agg()
+    agg_7d = _empty_window_agg()
+    agg_month = _empty_window_agg()
+    agg_total = _empty_window_agg()
+    daily_map: dict[str, dict[str, Any]] = {}
+
+    for sess in all_sessions_raw:
+        _add_session_to_agg(agg_total, sess)
+        start_local = datetime.fromtimestamp(sess["start_ts"], tz=timezone.utc).astimezone(now_local.tzinfo)
+        day_key = start_local.strftime("%Y-%m-%d")
+        month_key = start_local.strftime("%Y-%m")
+
+        if day_key == today_str:
+            _add_session_to_agg(agg_today, sess)
+        if sess["end_ts"] >= cutoff_7d_ts:
+            _add_session_to_agg(agg_7d, sess)
+        if month_key == month_str:
+            _add_session_to_agg(agg_month, sess)
+
+        d_entry = daily_map.setdefault(
+            day_key,
+            {"date": day_key, "usage_seconds": 0, "tokens_total": 0, "sessions": 0, "turns": 0},
+        )
+        d_entry["usage_seconds"] += sess["duration_seconds"]
+        d_entry["tokens_total"] += sess["tokens_total"]
+        d_entry["sessions"] += 1
+        d_entry["turns"] += sess["turns"]
+
+    daily_logs = []
+    for day_key in sorted(daily_map.keys(), reverse=True)[:14]:
+        d_e = daily_map[day_key]
+        daily_logs.append({
+            "date": d_e["date"],
+            "usage_minutes": round(d_e["usage_seconds"] / 60.0, 1),
+            "usage_formatted": _format_duration_short(d_e["usage_seconds"]),
+            "tokens_total": d_e["tokens_total"],
+            "sessions": d_e["sessions"],
+            "turns": d_e["turns"],
+        })
+
+    def _public_session(s: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "conversation_id": s["conversation_id"],
+            "start": s["start"],
+            "end": s["end"],
+            "duration_seconds": s["duration_seconds"],
+            "duration": s["duration"],
+            "turns": s["turns"],
+            "prompts": s["prompts"],
+            "tokens_input": s["tokens_input"],
+            "tokens_output": s["tokens_output"],
+            "tokens_cache_read": s["tokens_cache_read"],
+            "tokens_total": s["tokens_total"],
+            "models": s["models"],
+        }
+
+    all_sessions_public = [_public_session(s) for s in all_sessions_raw]
+    recent_sessions = all_sessions_public[:20]
+    last_session = all_sessions_public[0] if all_sessions_public else None
+
+    # Persist time_logs.jsonl atomically when sessions change
+    sig = (
+        len(all_sessions_public),
+        f"{last_session['end']}:{last_session['tokens_total']}" if last_session else "",
+    )
+    if sig != _LAST_TIMELOG_SIGNATURE:
+        try:
+            tmp_path = TIME_LOGS_PATH.with_suffix(".jsonl.tmp")
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                for item in all_sessions_public:
+                    fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+            os.replace(tmp_path, TIME_LOGS_PATH)
+            _LAST_TIMELOG_SIGNATURE = sig
+        except Exception as exc:
+            _LOGGER.warning("Failed to write %s: %s", TIME_LOGS_PATH, exc)
+
+    usage_stats = {
+        "idle_timeout_seconds": idle_timeout,
+        "today": _finalize_window_agg(agg_today),
+        "7d": _finalize_window_agg(agg_7d),
+        "month": _finalize_window_agg(agg_month),
+        "total": _finalize_window_agg(agg_total),
+        "last_session": last_session,
+        "recent_sessions": recent_sessions,
+        "daily_logs": daily_logs,
+        "total_sessions_logged": len(all_sessions_public),
+    }
+    return usage_stats, all_sessions_public
+
+
 def sync_once(client: HomeAssistantClient) -> bool:
     """Fetch current quota and publish all sensors with fail-fast circuit breaker."""
     global _CONSECUTIVE_FETCH_FAILURES
@@ -876,6 +1277,10 @@ def sync_once(client: HomeAssistantClient) -> bool:
     credits_data = fetch_credits_from_agy()
     if credits_data is not None:
         payload["credits"] = credits_data
+
+    usage_stats, all_sessions = collect_local_usage_and_timelogs()
+    if usage_stats is not None:
+        payload["usage_stats"] = usage_stats
 
     # 1. Push payload to Home Assistant Custom Component webhook
     try:
@@ -1206,8 +1611,104 @@ def sync_once(client: HomeAssistantClient) -> bool:
                     "version": VERSION,
                 },
             )
+            synced_count += 1
 
-        _update_quota_snapshot("Online", now_iso, json_buckets, ai_credits=ai_credits_val)
+        # Local transcript Usage Time, Tokens Used & Time Logs sensors
+        if usage_stats is not None:
+            idle_to = usage_stats.get("idle_timeout_seconds", DEFAULT_SESSION_IDLE_TIMEOUT)
+            window_meta = [
+                ("today", "Today", "measurement"),
+                ("7d", "Last 7 Days", "measurement"),
+                ("month", "This Month", "measurement"),
+                ("total", "All-Time", "total_increasing"),
+            ]
+            for w_key, w_label, s_class in window_meta:
+                w_data = usage_stats.get(w_key, {})
+                client.post_state(
+                    f"sensor.antigravity_tokens_{w_key}",
+                    w_data.get("tokens_total", 0),
+                    {
+                        "friendly_name": f"Antigravity Tokens Used ({w_label})",
+                        "unit_of_measurement": "tokens",
+                        "state_class": s_class,
+                        "icon": "mdi:counter",
+                        "input_tokens": w_data.get("tokens_input", 0),
+                        "output_tokens": w_data.get("tokens_output", 0),
+                        "cache_read_tokens": w_data.get("tokens_cache_read", 0),
+                        "thinking_tokens": w_data.get("tokens_thinking", 0),
+                        "sessions": w_data.get("sessions", 0),
+                        "turns": w_data.get("turns", 0),
+                        "prompts": w_data.get("prompts", 0),
+                        "by_model": w_data.get("by_model", {}),
+                        "last_synced": now_iso,
+                        "version": VERSION,
+                    },
+                )
+                synced_count += 1
+
+                client.post_state(
+                    f"sensor.antigravity_usage_time_{w_key}",
+                    w_data.get("usage_minutes", 0.0),
+                    {
+                        "friendly_name": f"Antigravity Usage Time ({w_label})",
+                        "unit_of_measurement": "min",
+                        "device_class": "duration",
+                        "state_class": s_class,
+                        "icon": "mdi:timer-outline",
+                        "formatted": w_data.get("usage_formatted", "0m"),
+                        "hours": w_data.get("usage_hours", 0.0),
+                        "seconds": w_data.get("usage_seconds", 0),
+                        "sessions": w_data.get("sessions", 0),
+                        "turns": w_data.get("turns", 0),
+                        "prompts": w_data.get("prompts", 0),
+                        "idle_timeout_seconds": idle_to,
+                        "last_synced": now_iso,
+                        "version": VERSION,
+                    },
+                )
+                synced_count += 1
+
+            last_sess = usage_stats.get("last_session")
+            last_sess_state = last_sess["duration"] if last_sess else "None"
+            last_sess_attrs: dict[str, Any] = {
+                "friendly_name": "Antigravity Last Session",
+                "icon": "mdi:history",
+                "total_sessions_logged": usage_stats.get("total_sessions_logged", 0),
+                "idle_timeout_seconds": idle_to,
+                "recent_sessions": usage_stats.get("recent_sessions", []),
+                "daily_logs": usage_stats.get("daily_logs", []),
+                "last_synced": now_iso,
+                "version": VERSION,
+            }
+            if last_sess:
+                last_sess_attrs.update({
+                    "conversation_id": last_sess["conversation_id"],
+                    "start": last_sess["start"],
+                    "end": last_sess["end"],
+                    "duration_seconds": last_sess["duration_seconds"],
+                    "turns": last_sess["turns"],
+                    "prompts": last_sess["prompts"],
+                    "tokens_total": last_sess["tokens_total"],
+                    "tokens_input": last_sess["tokens_input"],
+                    "tokens_output": last_sess["tokens_output"],
+                    "tokens_cache_read": last_sess["tokens_cache_read"],
+                    "models": last_sess["models"],
+                })
+            client.post_state(
+                "sensor.antigravity_last_session",
+                last_sess_state,
+                last_sess_attrs,
+            )
+            synced_count += 1
+
+        _update_quota_snapshot(
+            "Online",
+            now_iso,
+            json_buckets,
+            ai_credits=ai_credits_val,
+            usage_stats=usage_stats,
+            all_sessions=all_sessions,
+        )
 
     except HomeAssistantUnreachableError as exc:
         _LOGGER.warning("Home Assistant became unreachable during sync (%s). Aborting remaining updates.", exc)

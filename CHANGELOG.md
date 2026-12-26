@@ -5,6 +5,19 @@ All notable changes to the **Gemini Usage Monitor for Home Assistant** (`ha_gemi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-26
+
+### 🚀 Added
+* **Local Transcript Usage Time, Tokens Used & Session Time Logs**:
+  * Added an incremental (`mtime`/size-cached) Antigravity transcript scanner in `sync_antigravity_quota.py` that parses `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` into discrete work sessions (splitting on configurable `SESSION_IDLE_TIMEOUT`, default `300s` / 5 minutes).
+  * Added 9 new Home Assistant sensors (published both via REST API and pushed to the HACS integration webhook under the **Google Antigravity** device):
+    * **Tokens Used**: `sensor.antigravity_tokens_today`, `_7d`, `_month`, and `_total` with `input_tokens`, `output_tokens`, `cache_read_tokens`, `thinking_tokens`, `sessions`, `turns`, `prompts`, and `by_model` breakdown attributes.
+    * **Usage Time**: `sensor.antigravity_usage_time_today`, `_7d`, `_month`, and `_total` (`device_class: duration`, unit `min`) with `formatted` (`Xh Ym`), `hours`, `seconds`, `sessions`, `turns`, and `prompts` attributes.
+    * **Session Time Logs**: `sensor.antigravity_last_session` with full last-session metadata plus `recent_sessions` (last 20 sessions) and `daily_logs` (last 14 days) for Lovelace time-log tables.
+  * Persists full session history atomically to `time_logs.jsonl` (git-ignored) whenever sessions change.
+  * Added read-only JSON feeds `/usage.json` and `/timelogs.json` (plus a compact `usage` summary inside `/quota.json`) on the local HTTP server (`:8787`), and `/api/gemini_usage/timelogs.json` (plus `usage` inside `/api/gemini_usage/quota.json`) on Home Assistant.
+  * Added Lovelace **Usage Time, Tokens & Time Logs** card example to `README.md`.
+
 ## [1.2.4] - 2026-11-29
 
 ### 🛡️ Fixed & Hardened

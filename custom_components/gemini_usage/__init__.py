@@ -129,8 +129,55 @@ class AntigravityQuotaJsonView(HomeAssistantView):
             except (ValueError, TypeError):
                 pass
 
+        tok_today_st = hass.states.get("sensor.antigravity_tokens_today")
+        time_today_st = hass.states.get("sensor.antigravity_usage_time_today")
+        if tok_today_st is not None or time_today_st is not None:
+            payload["usage"] = {
+                "tokens_today": int(round(_num_val("sensor.antigravity_tokens_today"))),
+                "tokens_7d": int(round(_num_val("sensor.antigravity_tokens_7d"))),
+                "tokens_month": int(round(_num_val("sensor.antigravity_tokens_month"))),
+                "tokens_total": int(round(_num_val("sensor.antigravity_tokens_total"))),
+                "usage_minutes_today": round(_num_val("sensor.antigravity_usage_time_today"), 1),
+                "usage_formatted_today": (
+                    time_today_st.attributes.get("formatted", "0m") if time_today_st else "0m"
+                ),
+                "usage_minutes_7d": round(_num_val("sensor.antigravity_usage_time_7d"), 1),
+                "sessions_today": (
+                    time_today_st.attributes.get("sessions", 0) if time_today_st else 0
+                ),
+            }
+
         return self.json(
             payload,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+class AntigravityTimeLogsJsonView(HomeAssistantView):
+    """Read-only JSON endpoint returning recent Antigravity session time logs and daily summaries."""
+
+    url = "/api/gemini_usage/timelogs.json"
+    name = "api:gemini_usage:timelogs_json"
+    requires_auth = False
+
+    async def get(self, request: web.Request) -> web.Response:
+        """Return recent sessions and daily logs from sensor.antigravity_last_session."""
+        hass: HomeAssistant = request.app["hass"]
+        last_st = hass.states.get("sensor.antigravity_last_session")
+        if last_st is None:
+            return self.json(
+                {"sessions": [], "daily_logs": [], "total_sessions_logged": 0},
+                headers={"Cache-Control": "no-store"},
+            )
+        attrs = last_st.attributes
+        return self.json(
+            {
+                "last_session": last_st.state,
+                "total_sessions_logged": attrs.get("total_sessions_logged", 0),
+                "sessions": attrs.get("recent_sessions", []),
+                "daily_logs": attrs.get("daily_logs", []),
+                "last_synced": attrs.get("last_synced"),
+            },
             headers={"Cache-Control": "no-store"},
         )
 
@@ -191,6 +238,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     if not domain_data.get("_quota_json_view_registered"):
         hass.http.register_view(AntigravityQuotaJsonView())
+        hass.http.register_view(AntigravityTimeLogsJsonView())
         domain_data["_quota_json_view_registered"] = True
 
     # Tell HA to set up our sensor platform.  HA calls sensor.async_setup_entry

@@ -418,7 +418,11 @@ class AntigravityQuotaSensor(CoordinatorEntity, SensorEntity):
         self._attr_unique_id = f"{entry.entry_id}_{sensor_key}"
         self._attr_device_info = _antigravity_device_info(entry)
         self._attr_unit_of_measurement = sensor_def.get("unit")
-        if (
+        if sensor_def.get("device_class"):
+            self._attr_device_class = sensor_def.get("device_class")
+        if sensor_def.get("state_class") == "total_increasing":
+            self._attr_state_class = SensorStateClass.TOTAL_INCREASING
+        elif (
             sensor_def.get("state_class") == "measurement"
             or sensor_def.get("unit") in ("%", "%/h")
             or sensor_def.get("type") in ("dynamic", "used", "remaining", "burn_rate", "projected")
@@ -428,6 +432,8 @@ class AntigravityQuotaSensor(CoordinatorEntity, SensorEntity):
     @property
     def state_class(self) -> SensorStateClass | None:
         """Return state class for long-term statistics tracking."""
+        if self._sensor_def.get("state_class") == "total_increasing":
+            return SensorStateClass.TOTAL_INCREASING
         if (
             self._sensor_def.get("state_class") == "measurement"
             or self._sensor_def.get("unit") in ("%", "%/h")
@@ -491,6 +497,29 @@ class AntigravityQuotaSensor(CoordinatorEntity, SensorEntity):
                 return credits_data.get("remaining_credits")
             return None
 
+        if sensor_type == "usage_tokens":
+            usage_stats = ag_data.get("usage_stats")
+            w_key = self._sensor_def.get("window", "today")
+            if isinstance(usage_stats, dict) and isinstance(usage_stats.get(w_key), dict):
+                return usage_stats[w_key].get("tokens_total")
+            return None
+
+        if sensor_type == "usage_time":
+            usage_stats = ag_data.get("usage_stats")
+            w_key = self._sensor_def.get("window", "today")
+            if isinstance(usage_stats, dict) and isinstance(usage_stats.get(w_key), dict):
+                return usage_stats[w_key].get("usage_minutes")
+            return None
+
+        if sensor_type == "last_session":
+            usage_stats = ag_data.get("usage_stats")
+            if isinstance(usage_stats, dict):
+                last_sess = usage_stats.get("last_session")
+                if isinstance(last_sess, dict):
+                    return last_sess.get("duration", "0s")
+                return "None"
+            return None
+
         bucket_id = self._sensor_def.get("bucket_id")
         bucket = ag_data.get("buckets", {}).get(bucket_id)
         if not bucket:
@@ -544,6 +573,57 @@ class AntigravityQuotaSensor(CoordinatorEntity, SensorEntity):
             credits_data = ag_data.get("credits")
             if isinstance(credits_data, dict):
                 attrs["upgrade_uri"] = credits_data.get("upgrade_uri", "")
+
+        sensor_type = self._sensor_def.get("type", "")
+        usage_stats = ag_data.get("usage_stats")
+        if isinstance(usage_stats, dict):
+            if sensor_type == "usage_tokens":
+                w_data = usage_stats.get(self._sensor_def.get("window", "today"), {})
+                if isinstance(w_data, dict):
+                    attrs.update({
+                        "input_tokens": w_data.get("tokens_input", 0),
+                        "output_tokens": w_data.get("tokens_output", 0),
+                        "cache_read_tokens": w_data.get("tokens_cache_read", 0),
+                        "thinking_tokens": w_data.get("tokens_thinking", 0),
+                        "sessions": w_data.get("sessions", 0),
+                        "turns": w_data.get("turns", 0),
+                        "prompts": w_data.get("prompts", 0),
+                        "by_model": w_data.get("by_model", {}),
+                    })
+            elif sensor_type == "usage_time":
+                w_data = usage_stats.get(self._sensor_def.get("window", "today"), {})
+                if isinstance(w_data, dict):
+                    attrs.update({
+                        "formatted": w_data.get("usage_formatted", "0m"),
+                        "hours": w_data.get("usage_hours", 0.0),
+                        "seconds": w_data.get("usage_seconds", 0),
+                        "sessions": w_data.get("sessions", 0),
+                        "turns": w_data.get("turns", 0),
+                        "prompts": w_data.get("prompts", 0),
+                        "idle_timeout_seconds": usage_stats.get("idle_timeout_seconds"),
+                    })
+            elif sensor_type == "last_session":
+                attrs.update({
+                    "total_sessions_logged": usage_stats.get("total_sessions_logged", 0),
+                    "idle_timeout_seconds": usage_stats.get("idle_timeout_seconds"),
+                    "recent_sessions": usage_stats.get("recent_sessions", []),
+                    "daily_logs": usage_stats.get("daily_logs", []),
+                })
+                last_sess = usage_stats.get("last_session")
+                if isinstance(last_sess, dict):
+                    attrs.update({
+                        "conversation_id": last_sess.get("conversation_id"),
+                        "start": last_sess.get("start"),
+                        "end": last_sess.get("end"),
+                        "duration_seconds": last_sess.get("duration_seconds"),
+                        "turns": last_sess.get("turns"),
+                        "prompts": last_sess.get("prompts"),
+                        "tokens_total": last_sess.get("tokens_total"),
+                        "tokens_input": last_sess.get("tokens_input"),
+                        "tokens_output": last_sess.get("tokens_output"),
+                        "tokens_cache_read": last_sess.get("tokens_cache_read"),
+                        "models": last_sess.get("models"),
+                    })
 
         if bucket:
             attrs.update({
